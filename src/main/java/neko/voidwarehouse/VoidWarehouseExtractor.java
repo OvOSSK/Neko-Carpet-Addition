@@ -6,7 +6,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Container;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.HopperBlock;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -120,20 +119,19 @@ public final class VoidWarehouseExtractor {
      * <p>第 3 条是优先级规则：一条漏斗同时「上方是工作台」且「口朝另一个工作台」时，
      * <b>入库优先</b>。这样本轮之前就搭好的机器行为一个字都不变，
      * 不会因为新功能突然开始往反方向倒料。</p>
+     *
+     * <p><b>实现上只委托给 {@link VoidWarehouseHopper#roleOf}，不再自己问世界</b>（Issue #5）：
+     * 以前这里先问「正上方」、再问「口朝向」，而调用方 {@code pushItemsTick} 的 HEAD 已经
+     * 先问过「口朝向」了 —— 同一次 tick 里同一个坐标被问了两遍。现在整条 tick 只算一次角色，
+     * 这里、tick 缓存、{@code ejectItems} 三处共用同一个结果。</p>
      */
     public static boolean isExtractor(ServerLevel level, BlockPos pos, BlockState state) {
-        if (!VoidWarehouseSettings.voidWarehouse) {
-            return false;
-        }
-        if (!state.is(Blocks.HOPPER)) {
-            // 理论上不会发生（只从漏斗自己的 tick / 出料里调用），防御性判断
-            return false;
-        }
-        if (!VoidWarehouseTerminals.isWorkbench(level, pos.above())) {
-            return false;
-        }
-        Direction facing = state.getValue(HopperBlock.FACING);
-        return !VoidWarehouseTerminals.isWorkbench(level, pos.relative(facing));
+        // 判定只有一份：{@link VoidWarehouseHopper#roleOf}。
+        // 这样「tick 钩子缓存下来的角色」与「这里单点问一次」不可能给出两种答案 ——
+        // 早先两边各写一遍，加一条条件时漏改一边就会静默出现「入库按新规则、出料按旧规则」。
+        // 传 null：这里只问「结构上是不是出料漏斗」，不关心此刻有没有货
+        // （判空留给 HEAD 那条路径 —— 空漏斗由 roleOf 自己落到 ROLE_NONE）
+        return VoidWarehouseHopper.roleOf(level, pos, state, null) == VoidWarehouseHopper.ROLE_EXTRACTOR;
     }
 
     /**
@@ -162,7 +160,7 @@ public final class VoidWarehouseExtractor {
             // 走统一的「取出」入口：成品有货就直接扣成品，成品一件都没有且规则允许时
             // 改用 9 合 1 兑换（例如分类物是铁块、仓库里只剩铁粒）。
             // 兑换的账由 withdraw 内部一次性提交，这里的 setItem 一定能成功，所以不需要回滚路径。
-            VoidWarehouseData.Withdrawal withdrawal =
+            Withdrawal withdrawal =
                     data.withdraw(sample, BigInteger.valueOf(room));
             if (withdrawal.isEmpty()) {
                 continue;
@@ -283,13 +281,13 @@ public final class VoidWarehouseExtractor {
      *   <li><b>{@link #pull} 一个字不用改</b>：格子恒为 1/1，{@code room} 天然是 0；</li>
      *   <li><b>速率</b>：每 tick 1 个 = 20 个/秒，是原版漏斗（2.5 个/秒）的 8 倍；
      *       这也是「一次只能搬一件」的物品在物理上的上限；</li>
-     *   <li><b>不丢不复制</b>：下游不收就整笔撤回仓库（{@link VoidWarehouseData.Withdrawal#returnUnplaced}），
+     *   <li><b>不丢不复制</b>：下游不收就整笔撤回仓库（{@link Withdrawal#returnUnplaced}），
      *       取货走 {@link VoidWarehouseData#withdraw}，仓库扣多少下游就收多少。</li>
      * </ul>
      *
      * <h2>为什么给 {@code addItem} 的是副本</h2>
      * <p>{@code addItem} 会<b>就地 shrink</b> 传进去的那个堆叠。而
-     * {@link VoidWarehouseData.Withdrawal#returnUnplaced} 是拿它自己保存的那个堆叠的
+     * {@link Withdrawal#returnUnplaced} 是拿它自己保存的那个堆叠的
      * <b>当前数量</b>去算「该退多少」的 —— 直接喂原件，撤销量会算成 0，下游一拒收就丢东西。
      * 所以这里先 {@code copy()} 一份给 {@code addItem}，撤销时仍以「原本要送几个」为准。</p>
      *
@@ -300,7 +298,7 @@ public final class VoidWarehouseExtractor {
                                          Direction side, ItemStack sample) {
         VoidWarehouseData data = VoidWarehouse.data(level.getServer());
         // 取 1 个：不可堆叠物一次也只能搬 1 个，多取没有意义
-        VoidWarehouseData.Withdrawal withdrawal = data.withdraw(sample, BigInteger.ONE);
+        Withdrawal withdrawal = data.withdraw(sample, BigInteger.ONE);
         if (withdrawal.isEmpty()) {
             // 仓库这件没货了（或者换不出来）→ 什么都不做，标本原样留着
             return false;

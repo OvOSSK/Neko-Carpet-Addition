@@ -34,6 +34,10 @@ import net.minecraft.world.item.Item;
 
 import net.minecraft.world.level.Level;
 
+import neko.voidwarehouse.search.SearchNetwork;
+
+
+
 import java.math.BigInteger;
 
 import java.util.Set;
@@ -106,7 +110,7 @@ import java.util.Set;
 
  * <b>取空之后再存回来还是待在原来的位置</b>，不会掉到队尾。</p>
 
- * <p>开关打开后换成<b>数量从大到小</b>排列（{@link VoidWarehouseData#amountOrder()}）：
+ * <p>开关打开后换成<b>数量从大到小</b>排列（{@link WarehouseDisplayOrder#byAmount()}）：
 
  * 数量相同的物品仍按创造栏顺序，所以不会互相抖动。<b>它只改显示</b>，
 
@@ -215,6 +219,12 @@ import java.util.Set;
  */
 
 public class VoidWarehouseMenu extends ChestMenu {
+
+    /** 只在「占位图标漏进背包」这种本该不可能发生的路径上说话（见 #purgePlaceholders） */
+
+    private static final org.slf4j.Logger LOGGER =
+
+            org.slf4j.LoggerFactory.getLogger("carpet_neko_addition/void_warehouse");
 
     // 聊天提示统一走 VoidWarehouseText.info()：亮金前缀 + 灰色正文，一眼能和普通聊天分开；
 
@@ -608,6 +618,12 @@ public class VoidWarehouseMenu extends ChestMenu {
 
     public void removed(Player player) {
 
+        // 关界面是最后一道闸：占位图标一旦漏进背包 / 光标，在这里清掉再走。
+
+        // 必须放在下面那个「光标是空的就直接 return」之前 —— 空光标是最常见的情形。
+
+        this.purgePlaceholders(player);
+
         ItemStack carried = this.getCarried();
 
         if (carried.isEmpty()) {
@@ -684,39 +700,57 @@ public class VoidWarehouseMenu extends ChestMenu {
 
             int rowIndex = slotId - VoidWarehouseData.NAV_START;
 
+            boolean acted = false;
+
             if (input == ClickType.PICKUP && button == 0) {
 
                 if (VoidWarehouseNav.isScreenToggle(rowIndex)) {
 
                     this.switchScreen(player);
 
+                    acted = true;
+
                 } else if (VoidWarehouseNav.isShulkerToggle(rowIndex)) {
 
                     this.toggleShulkerMode(player);
+
+                    acted = true;
 
                 } else if (VoidWarehouseNav.isSortToggle(rowIndex)) {
 
                     this.toggleAmountSort(player);
 
+                    acted = true;
+
                 } else if (VoidWarehouseNav.isPageButton(rowIndex)) {
 
-                    this.flipPage(slotId);
+                    // 翻页 / 换页时页码没动就什么都没发（见 flipPage 的早退），
+
+                    // 这一下同样要把客户端的预测摁掉
+
+                    acted = this.flipPage(slotId);
 
                 }
 
             }
 
-            // 红色玻璃片占位格，以及其它任何输入：不做任何操作
+            // 红色玻璃片占位格，以及其它任何输入：不做任何操作。
+
+            // 但<b>客户端已经按原版语义预测过了</b>（它眼里这就是个能捡的玻璃片），
+
+            // 所以必须把 54 格全量发回去把那一帧预测摁掉，否则占位图标会留在客户端背包里。
+
+            if (!acted) {
+
+                this.discardPrediction(player);
+
+            }
 
             return;
 
         }
 
-        // ---- 第 1..5 行：本页仓库内容 ----
 
-        // 「这一格是谁」只解析这一次，后面渲染 / 取出 / 存入全都用这一个值 ——
-
-        // 数量排序、以及「可兑条目会随库存出现 / 消失」，都会让两次解析给出不同结果。
 
         // Deposit the cursor stack before resolving the display slot: empty cells and
         // filtered-out cells are valid destinations too. Reuse the same validation
@@ -731,25 +765,43 @@ public class VoidWarehouseMenu extends ChestMenu {
         }
         // ---- 第 1..5 行：本页内容（仓库格 / 合成页条目）----
 
-        // 先记一笔「玩家动手了」：位置钉住的空闲重排在等这个计时器归零，
-
-        // 手没停的时候一格都不会挪（见 VoidWarehousePageContainer#IDLE_TICKS）。
-
-        this.pageContainer.noteInteraction();
-
         // 「这一格是谁」只解析这一次，后面渲染 / 取出 / 存入全都用这一个值 ——
 
         // 数量排序、以及条目会随库存出现 / 消失，都会让两次解析给出不同结果。
 
-        VoidWarehouseData.DisplaySlot target = this.slotAt(slotId);
+        DisplaySlot target = this.slotAt(slotId);
 
         if (target.isEmpty()) {
 
-            // 空格子（屏障占位符）：任何输入都无响应，纯占位，直接返回、不做任何重发
+            // 空格子（屏障占位符）：任何输入都无响应，纯占位。
+
+            // 🔴 但「无响应」不等于「什么都不用做」：客户端是纯原版大箱子，它不认识
+
+            //    PlaceholderSlot#mayPickup，看见格子里的屏障就照常做本地预测 ——
+
+            //    Shift 一下就把「屏障」搬进了客户端背包。这里必须全量重发，
+
+            //    用服务端的绝对真相把那一帧预测摁掉，并顺手清掉已经漏进背包的占位图标。
+
+            this.discardPrediction(player);
 
             return;
 
         }
+
+        // 🔴 只有<b>真的落到实物上</b>的那一下才算「玩家在动手」（2026-11-30 实机反馈）：
+
+        //    取空一格之后那一格是空洞，玩家会去点它（想确认是不是取没了），
+
+        //    满页的空格子也常被顺手点到。以前这里在「判空」之前就记账，于是每一次空点
+
+        //    都把空闲计时清零，IDLE_TICKS（40 tick = 2 秒）永远攒不满 —— 空洞和它那片「禁止符号」
+
+        //    就一直赖在界面上（玩家原话：「当物品取出后会出现这个情况」）。
+
+        //    挪到判空之后记账，空点不再延长空洞；真在取货的那几下照样不重排。
+
+        this.pageContainer.noteInteraction();
 
         // 潜影盒模式下，所有「取出」动作都换成交出 1 个装满的潜影盒；
 
@@ -861,6 +913,8 @@ public class VoidWarehouseMenu extends ChestMenu {
 
                 } else {
 
+                    this.discardPrediction(player);
+
                     return;
 
                 }
@@ -933,6 +987,10 @@ public class VoidWarehouseMenu extends ChestMenu {
 
                     super.clicked(slotId, button, input, player);
 
+                    // 原版只丢光标那一份，但客户端对「丢弃一格」同样做过预测，收一下尾
+
+                    this.discardPrediction(player);
+
                     return;
 
                 }
@@ -953,7 +1011,11 @@ public class VoidWarehouseMenu extends ChestMenu {
 
             case CLONE -> {
 
-                // 拒绝：创造模式中键克隆是唯一能凭空造物的路径
+                // 拒绝：创造模式中键克隆是唯一能凭空造物的路径。
+
+                // 拒绝之后同样要重发：客户端已经克隆了一份在光标上。
+
+                this.discardPrediction(player);
 
             }
 
@@ -961,7 +1023,91 @@ public class VoidWarehouseMenu extends ChestMenu {
 
                 // 未来的新输入类型：一律不处理，宁可无操作也不冒险
 
+                this.discardPrediction(player);
+
             }
+
+        }
+
+    }
+
+
+
+    /**
+
+     * 「服务端决定这一下什么都不做」的统一收尾。
+
+     *
+
+     * <h2>为什么不能只是 {@code return}</h2>
+
+     * <p>本界面在客户端眼里是<b>纯原版 6 行大箱子</b> —— 它用原版 {@code AbstractContainerMenu}
+
+     * 的预测算法先改自己的本地视图，再把点击包发上来。服务端如果什么都不回，客户端就<b>永远
+
+     * 停在那次预测上</b>：屏障占位图标被 Shift 进背包、或被光标带走，看起来就是「卡进背包了」。
+
+     * 所以每一条「拒绝」的路径都必须把 54 格全量发回去，用绝对真相覆盖客户端的本地预测。</p>
+
+     *
+
+     * <h2>为什么还要清一遍背包</h2>
+
+     * <p>重发只覆盖<b>菜单里的槽位</b>；真要有一份占位图标经别的路径（旧版本残留、别的模组的
+
+     * 预测）落进背包，光重发是抹不掉的。这里按「屏障 + 我们那段文案」精确识别
+
+     * （见 {@link VoidWarehousePageContainer#isPlaceholder}），玩家自己存的屏障不受影响。</p>
+
+     */
+
+    private void discardPrediction(Player player) {
+
+        this.purgePlaceholders(player);
+
+        this.syncAllViewers(player);
+
+    }
+
+
+
+    /** 把漏进玩家背包的<b>占位图标</b>清掉；真正的物品与玩家自己的屏障一律不碰 */
+
+    private void purgePlaceholders(Player player) {
+
+        if (player == null) {
+
+            return;
+
+        }
+
+        var inventory = player.getInventory();
+
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+
+            ItemStack stack = inventory.getItem(i);
+
+            if (VoidWarehousePageContainer.isPlaceholder(stack)) {
+
+                inventory.setItem(i, ItemStack.EMPTY);
+
+                LOGGER.warn("虚空仓库：清掉背包第 {} 格里的占位图标（{} × {}）—— 客户端预测漏出来的",
+
+                        i, stack.getCount(), stack.getItem());
+
+            }
+
+        }
+
+        ItemStack carried = this.getCarried();
+
+        if (VoidWarehousePageContainer.isPlaceholder(carried)) {
+
+            this.setCarried(ItemStack.EMPTY);
+
+            LOGGER.warn("虚空仓库：清掉光标上的占位图标（{} × {}）",
+
+                    carried.getCount(), carried.getItem());
 
         }
 
@@ -1011,7 +1157,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         // ② 这一格现在到底是什么，只解析一次（数量排序 / 条目都会让它随时间变）
 
-        VoidWarehouseData.DisplaySlot target = this.slotAt(slotId);
+        DisplaySlot target = this.slotAt(slotId);
 
         if (target.isEmpty()) {
 
@@ -1047,9 +1193,13 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      * 所以只是极短的一帧回弹，不会留下错误状态。</p>
 
+     *
+
+     * @return 真的换了页并发包了（{@code false} = 到头了，什么都没发，调用方要自己收尾）
+
      */
 
-    private void flipPage(int slotId) {
+    private boolean flipPage(int slotId) {
 
         int rowIndex = slotId - VoidWarehouseData.NAV_START;
 
@@ -1073,7 +1223,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         if (target == current) {
 
-            return;
+            return false;
 
         }
 
@@ -1082,6 +1232,8 @@ public class VoidWarehouseMenu extends ChestMenu {
         // 只有本菜单的槽位内容变了（页码是本玩家私有的）
 
         this.sendAllDataToRemote();
+
+        return true;
 
     }
 
@@ -1225,7 +1377,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private void withdrawShulkerBox(VoidWarehouseData.DisplaySlot target, Player player) {
+    private void withdrawShulkerBox(DisplaySlot target, Player player) {
 
         this.withdrawShulkerBox(target, player, false);
 
@@ -1241,7 +1393,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private void withdrawShulkerBox(VoidWarehouseData.DisplaySlot target, Player player,
+    private void withdrawShulkerBox(DisplaySlot target, Player player,
 
                                     boolean forceCraft) {
 
@@ -1321,11 +1473,15 @@ public class VoidWarehouseMenu extends ChestMenu {
 
                     : this.data.planExchangeMax(target.template(), BigInteger.valueOf(capacity));
 
-            available = exchange == null
+            // 🔴 <b>交付量直接取计划量</b>，绝不自己再算一遍：盒子装几个、账上扣几份料
 
-                    ? 0L
+            //    必须是<b>同一个数</b>。曾经这里写的是 `min(exchange.amount(), capacity)`，
 
-                    : exchange.amount().min(BigInteger.valueOf(capacity)).longValue();
+            //    看着等价，但下面 ② 的预留还会再改一次 available，而 applyExchange 用的是
+
+            //    这份 exchange —— 那就是「盒里 2 个、账上扣 864 个的料」（2026-11-23 P0）。
+
+            available = exchange == null ? 0L : exchange.amount().longValue();
 
         }
 
@@ -1337,11 +1493,11 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         // ② 盒子材料够不够？—— 优先消耗仓库里现成的空潜影盒，不够的那些才动用潜影壳 + 箱子。
 
-        //    必须与「聊天按数量取货」用同一份算法（VoidWarehouseData.planBoxMaterials），
+        //    必须与「聊天按数量取货」用同一份算法（WarehouseBoxes.planBoxMaterials），
 
         //    否则玩家会遇到「库里有空盒，却在界面里被要求补潜影壳」的分裂行为。
 
-        VoidWarehouseData.BoxMaterials plan = this.data.planBoxMaterials(1);
+        WarehouseBoxes.BoxMaterials plan = this.data.planBoxMaterials(1);
 
         // 🔴 目标物本身就是盒子材料（潜影壳 / 箱子）：这一盒的成本只能从那批货<b>之外</b>出。
 
@@ -1353,7 +1509,15 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         //    例：仓库 1728 壳 + 1 箱 → 交出的那盒装 <b>1726</b> 个，另扣 2 壳 + 1 箱，账是平的。
 
-        if (VoidWarehouseShulker.isBoxPart(template)) {
+        //    ⚠️ 但这条预留<b>只对「货从现货里出」成立</b>：合成页的配方条目是<b>现做</b>的，
+
+        //    仓库里那几个箱子一个都不会少，拿现货量去收口只会把「能造 864 个」压成
+
+        //    「现货 2 个」（P0 的另一半，见 VoidWarehouseWithdraw 第 ② 段的同一口径）。
+
+        boolean leavingFromStock = !forceCraft;
+
+        if (VoidWarehouseShulker.isBoxPart(template) && leavingFromStock) {
 
             long reserve = (template.is(Items.SHULKER_SHELL) ? plan.shells() : 0)
 
@@ -1363,9 +1527,9 @@ public class VoidWarehouseMenu extends ChestMenu {
 
                     .min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
 
-            available = Math.min(available, Math.max(0L, have - reserve));
+            long capped = Math.min(available, Math.max(0L, have - reserve));
 
-            if (available <= 0) {
+            if (capped <= 0) {
 
                 this.message(player, this.msgNoBoxParts());
 
@@ -1373,9 +1537,61 @@ public class VoidWarehouseMenu extends ChestMenu {
 
             }
 
+            if (capped != available) {
+
+                available = capped;
+
+                // 🔴 数量一改，那份「凑够 available 个」的账就作废了 —— <b>必须重规划</b>。
+
+                //    不重规划就是「盒里 2 个、账上扣 864 个的料」，与上面 ① 同一条不变式。
+
+                //    ⚠️ 但只对「货是从计划里来的」成立。真实格（{@code target.entry() != null}）
+
+                //    根本没有 exchange 这一份账：它按数量从库存里拿，amountExact 收口之后
+
+                //    那个数就是真值。在这里无脑重规划会去问「潜影壳能不能兑换 1726 个」——
+
+                //    壳不在兑换表里，planExchangeMax 直接给 null，于是「点壳装盒」整条路
+
+                //    被自己的收口掐死（FillSelfCheck E13 实测：给 0 盒，正确答案是 1 盒装 1726 个）。
+
+                if (exchange != null) {
+
+                    exchange = this.data.planExchangeMax(template, BigInteger.valueOf(available));
+
+                    if (exchange == null || exchange.amount().signum() <= 0) {
+
+                        this.message(player, this.msgNoBoxParts());
+
+                        return;
+
+                    }
+
+                    available = Math.min(available, exchange.amount().longValue());
+
+                }
+
+            }
+
         }
 
-        if (!this.data.hasBoxMaterials(plan, template, BigInteger.valueOf(available))) {
+        // 🔴 最后一道闸：<b>盒里装的量 == 账上扣的量</b>。破了就整次放弃 ——
+
+        //    宁可什么也不给，也绝不允许「交付与扣账不同源」这种凭空造物 / 凭空吞货。
+
+        if (exchange != null && exchange.amount().longValue() != available) {
+
+            System.out.println("[虚空仓库] WARN 盒装取货的交付量与计划量不同源，整次放弃：available="
+
+                    + available + " plan=" + exchange.amount());
+
+            return;
+
+        }
+
+        if (!this.data.hasBoxMaterials(plan, leavingFromStock ? template : ItemStack.EMPTY,
+
+                BigInteger.valueOf(available))) {
 
             this.message(player, this.msgNoBoxParts());
 
@@ -1447,7 +1663,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private void withdrawOrStore(VoidWarehouseData.DisplaySlot target, Player player) {
+    private void withdrawOrStore(DisplaySlot target, Player player) {
 
         if (target.isEmpty()) {
 
@@ -1485,7 +1701,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private static boolean isCraftOffer(VoidWarehouseData.DisplaySlot target) {
+    private static boolean isCraftOffer(DisplaySlot target) {
 
         return target != null && target.offer() != null && target.offer().craft();
 
@@ -1511,7 +1727,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private void withdrawFrom(VoidWarehouseData.DisplaySlot target, int wanted, Player player) {
+    private void withdrawFrom(DisplaySlot target, int wanted, Player player) {
 
         this.withdrawFrom(target, wanted, player, false);
 
@@ -1529,7 +1745,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private void withdrawFrom(VoidWarehouseData.DisplaySlot target, int wanted, Player player,
+    private void withdrawFrom(DisplaySlot target, int wanted, Player player,
 
                               boolean forceCraft) {
 
@@ -1543,7 +1759,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         int ask = wanted > 0 ? wanted : Math.max(1, template.getMaxStackSize());
 
-        VoidWarehouseData.Withdrawal withdrawal = forceCraft
+        Withdrawal withdrawal = forceCraft
 
                 ? this.data.withdrawCrafted(template, BigInteger.valueOf(ask))
 
@@ -1567,8 +1783,11 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         // 背包塞不下：把没放下的那部分还回仓库（走 returnUnplaced，不受筛选规则影响，绝不丢东西）
 
-        withdrawal.returnUnplaced(withdrawal.taken() - moved.getCount());
-
+        // 🔴 传 0 = 「保留 0 个」= 剩余全部退回。
+        //   不能写成「已放下的数量」：moved 与 withdrawal.stack() 是同一个 ItemStack 引用，
+        //   moveItemStackTo 已经就地 shrink 了它，所以 withdrawal.taken() 此刻已经等于「剩余」，
+        //   taken() - moved.getCount() 恒为 0 —— 结果是对的，但那个算式是假的，会误导后来的人。
+        withdrawal.returnUnplaced(0);
         if (player instanceof ServerPlayer serverPlayer) {
 
             serverPlayer.sendSystemMessage(this.msgInvFull());
@@ -1619,7 +1838,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private void dropFromWarehouse(VoidWarehouseData.DisplaySlot target, Player player, int button) {
+    private void dropFromWarehouse(DisplaySlot target, Player player, int button) {
 
         if (target == null || target.isEmpty() || player == null) {
 
@@ -1631,7 +1850,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         // 丢它等于凭空造物（与 CLONE 分支同一条拒绝理由）。
 
-        VoidWarehouseData.Entry entry = target.entry();
+        Entry entry = target.entry();
 
         if (entry == null) {
 
@@ -1827,7 +2046,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
         if (index < VoidWarehouseData.NAV_START) {
 
-            VoidWarehouseData.DisplaySlot target = this.slotAt(index);
+            DisplaySlot target = this.slotAt(index);
 
             if (target.isEmpty()) {
 
@@ -2021,7 +2240,7 @@ public class VoidWarehouseMenu extends ChestMenu {
 
      */
 
-    private VoidWarehouseData.DisplaySlot slotAt(int slotId) {
+    private DisplaySlot slotAt(int slotId) {
 
         return this.pageContainer.slotAt(slotId);
 
@@ -2169,6 +2388,10 @@ public class VoidWarehouseMenu extends ChestMenu {
 
                 menu.sendAllDataToRemote();
 
+                // 目录跟着库存走：光重发 54 格不够，客户端搜索索引还是旧的那份。
+
+                SearchNetwork.pushCatalog(other, this.data);
+
                 synced = true;
 
             }
@@ -2178,6 +2401,8 @@ public class VoidWarehouseMenu extends ChestMenu {
         if (!synced) {
 
             this.sendAllDataToRemote();
+
+            SearchNetwork.pushCatalog(serverPlayer, this.data);
 
         }
 

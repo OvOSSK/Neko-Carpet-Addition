@@ -19,3 +19,9 @@ Third-party dependencies retain their respective licenses and attribution.
 2026-11-22 update by OvOSSK:
 Upstream snapshot: 866c72a5b91f44f45db3038d0a79d876de0410f3
 Minecraft 1.20.1 networking, NBT, recipe confirmation and UI adaptation.
+
+2026-12-29 update by OvOSSK
+Upstream snapshot: b963770f4b7a64e4c7dd7a64d180310038f4c7c9
+Adapted the hopper rule, storage and recipe persistence to 1.20.1.
+Updated live catalog delivery on the legacy network protocol, including
+the first push after startup. Kept direct cursor deposits and empty filters.

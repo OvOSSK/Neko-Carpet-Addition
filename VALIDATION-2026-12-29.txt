@@ -1,0 +1,17 @@
+2026-12-29 / Minecraft 1.20.1 Fabric
+Carpet Neko Addition 1.0.19 / Fabric 1.20.1
+Java 17, Gradle 8.5, Loom 1.5.8. Build passed, 13 JUnit tests passed.
+
+Isolated single-player test using the remapped release JARs
+Fabric Loader 0.20.1, Fabric API 0.92.12, Carpet 1.4.112, MaLiLib 0.16.3,
+Litematica 0.15.4 and Tweakeroo 0.17.1.
+Neko 1.0.19, Neko Client 0.5.9.1 and Hana 0.7.2.1-hana-neko.4.
+
+- A separate loopback Fabric development server reached Done, reported
+  voidWarehouseHoppers off by default, accepted both rules, saved and stopped.
+- With the warehouse open in single-player, the hopper held its items when
+  disabled. Enabling the rule moved 17 amethyst blocks into storage.
+- The catalog updated while the menu stayed open. A left click deposited
+  another three blocks from the cursor.
+- Verified unmatched and cleared search results with Neko Client.
+Hopper extraction and long-running multiplayer loads were not field-tested.
